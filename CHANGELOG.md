@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-19: setuptools is held at 83.0.0 or later
+
+`python-escpos` 3.1 requires `setuptools` without a version bound, so pip was
+satisfied by whatever copy an environment already had. Releases before 83.0.0
+have known vulnerabilities, the highest rated CVSS 8.8. `requirements.txt` now
+sets the lower bound itself.
+
+### Security
+
+- **An existing environment no longer keeps a vulnerable `setuptools`.** `requirements.txt` requires `setuptools>=83.0.0`, and `requirements-dev.txt` inherits the line. Where no `setuptools` was present, pip already installed a fixed release; where one was, from an earlier install or bundled with the virtual environment, it stayed. Tested with `setuptools` 84.0.0.
+
+### Known limitations
+
+- **Pillow stays at 12.3.0, which has open advisories rated up to CVSS 9.8.** The one release that fixes them, 13.0.0, requires Python 3.11, and this project supports Python 3.10 (`requires-python` in `pyproject.toml`). Moving the pin means dropping Python 3.10, which a patch release does not do.
+
+### Upgrade notes
+
+- Run `pip install -r requirements.txt` in an existing environment; pip upgrades `setuptools` there if it is older than 83.0.0. Nothing else changes.
+
 ## [0.1.1] - 2026-11-13: Text can no longer carry printer commands
 
 A review after the first release found two ways past the preview. Control
@@ -58,5 +77,6 @@ receipts, whose preview parses the bytes the printer receives.
 - No authentication; run it behind a reverse proxy.
 - Raster images and QR codes are not drawn.
 
+[0.1.2]: https://github.com/fidpa/thermal-receipt-webui/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/fidpa/thermal-receipt-webui/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/fidpa/thermal-receipt-webui/releases/tag/v0.1.0
