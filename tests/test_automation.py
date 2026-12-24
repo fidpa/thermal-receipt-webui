@@ -588,17 +588,293 @@ def test_an_unreadable_ledger_stops_printing(printing_app):
 @pytest.mark.parametrize(
     "content",
     [
-        '{"version": 1, "jobs": []}',
         '{"version": 1, "jobs": {"a": 5}}',
         '{"version": 1, "free": {"198.51.100.9": [5]}}',
         '{"version": 1, "keys": {"k": {"at_ts": 9e12}}}',
     ],
 )
-def test_a_ledger_of_the_wrong_shape_does_not_stop_the_service(printing_app, content):
-    """Valid JSON from a hand edit is treated like unparsable JSON, not as a 500."""
+def test_a_single_bad_entry_does_not_stop_the_service(printing_app, content):
+    """One entry spoiled by a hand edit is dropped; the rest is still good."""
     client, printer, state_dir = printing_app
     (state_dir / "jobs.json").write_text(content)
     assert client.get("/api/printer").status_code == 200
     body = client.post("/api/print", json={"text": "x", "key": "k"}).get_json()
     assert body["ok"] is True
     assert len(printer.jobs) == 1
+
+
+def test_a_damaged_ledger_prints_nothing_a_second_time(printing_app):
+    """Repaired, it still knows the key; started over, it printed again."""
+    client, printer, state_dir = printing_app
+    body = {"text": "Invoice", "key": "k1"}
+    client.post("/api/print", json=body)
+    ledger = state_dir / "jobs.json"
+    good = ledger.read_text(encoding="utf-8")
+    ledger.write_text(good[:-3], encoding="utf-8")
+
+    response = client.post("/api/print", json=body)
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "ledger_unavailable"
+    assert client.get("/api/printer").status_code == 503
+    assert ledger.read_text(encoding="utf-8") == good[:-3]
+
+    ledger.write_text(good, encoding="utf-8")
+    assert client.post("/api/print", json=body).get_json()["duplicate"] is True
+    assert len(printer.jobs) == 1
+
+
+# What a sender produces when it truncates in the middle of an emoji: valid JSON,
+# but half a surrogate pair, which UTF-8 cannot represent.
+HALF_EMOJI = "\ud83d"
+
+
+def test_half_an_emoji_in_the_text_prints_once(printing_app):
+    """The paper was out and the answer a 500, so every retry printed again."""
+    client, printer, _ = printing_app
+    text = f"Hallo {HALF_EMOJI}"
+    first = client.post("/api/print", json={"text": text, "key": "k", "history": True})
+    second = client.post("/api/print", json={"text": text, "key": "k", "history": True})
+    assert first.status_code == 200
+    assert first.get_json()["recorded"] is True
+    assert second.get_json()["duplicate"] is True
+    assert len(printer.jobs) == 1
+    assert client.get("/api/history").get_json()["entries"][0]["text"] == text
+
+
+def test_half_an_emoji_in_the_key_still_locks(printing_app):
+    """A key may hold any characters, and two different ones stay different."""
+    client, printer, state_dir = printing_app
+    key = f"kü-{HALF_EMOJI}"
+    first = client.post("/api/print", json={"text": "x", "key": key, "job": "b"})
+    second = client.post("/api/print", json={"text": "x", "key": key, "job": "b"})
+    assert first.status_code == 200
+    assert first.get_json()["recorded"] is True
+    assert second.get_json()["duplicate"] is True
+    assert len(printer.jobs) == 1
+
+    other = client.post("/api/print", json={"text": "y", "key": "kü-\ud83e", "job": "b"})
+    assert other.status_code == 200
+    assert other.get_json()["duplicate"] is False
+    assert len(printer.jobs) == 2
+
+    assert [entry["key"] for entry in client.get("/api/job/b").get_json()["keys"]] == [
+        key,
+        "kü-\ud83e",
+    ]
+    records = (state_dir / AUDIT_FILENAME).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["payload"]["key"] for line in records] == [key, key, "kü-\ud83e"]
+
+
+def test_half_an_emoji_in_a_refused_key_is_a_refusal(printing_app):
+    """The refusal is written to the audit record as well."""
+    client, printer, _ = printing_app
+    response = client.post("/api/print", json={"text": "", "key": HALF_EMOJI})
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "empty_text"
+    assert printer.jobs == []
+
+
+@pytest.fixture
+def quick_confirmation(monkeypatch):
+    """A printer so fast that a tenth of a second confirms a sheet."""
+    monkeypatch.setattr(jobs_module, "CONFIRM_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(jobs_module, "CONFIRM_SPEED_CM_PER_SECOND", 10_000.0)
+    monkeypatch.setattr(jobs_module, "CONFIRM_SHEET_SECONDS", 0.0)
+    return lambda: time.sleep(0.1)
+
+
+def send(client, number, key, **more):
+    """Print one numbered sheet of the job 'b' and return the answer."""
+    body = {"text": f"Sheet {number}", "job": "b", "seq": number, "key": key, **more}
+    return client.post("/api/print", json=body).get_json()
+
+
+@pytest.mark.parametrize(
+    "look",
+    [
+        lambda client: client.get("/api/job/b"),
+        lambda client: client.get("/api/job/unknown"),
+        lambda client: client.get("/api/printer"),
+        lambda client: client.post("/api/print", json={"text": "someone else"}),
+        lambda client: client.post("/api/print", json={"text": "x", "job": "other", "seq": 1}),
+    ],
+    ids=["own-job", "unknown-job", "printer", "free-print", "other-job"],
+)
+def test_an_empty_roll_counts_whoever_sees_it(printing_app, quick_confirmation, look):
+    """After the last sheet of a job nobody prints for it any more.
+
+    Only a status query or another sender can then notice the empty roll. The
+    note used to be taken by a print of the same job alone, and once the paper
+    was replaced the torn sheet counted as confirmed.
+    """
+    client, printer, _ = printing_app
+    send(client, 1, "b-1", final=True)
+    printer.status = list(OUT_OF_PAPER)
+    look(client)
+    printer.status = list(HEALTHY)
+    quick_confirmation()
+
+    job = client.get("/api/job/b").get_json()["job"]
+    assert job["interrupted"] is True
+    assert job["confirmed_seq"] is None
+    assert send(client, 1, "b-1")["error"] == "key_spent"
+
+
+def test_a_healthy_look_at_the_printer_settles_a_sheet(printing_app, quick_confirmation):
+    """What the interface saw coming out is not in doubt when the roll ends later."""
+    client, printer, _ = printing_app
+    send(client, 1, "b-1")
+    quick_confirmation()
+    client.get("/api/printer")
+    printer.status = list(OUT_OF_PAPER)
+    job = client.get("/api/job/b").get_json()["job"]
+    assert job["interrupted"] is False
+    assert job["confirmed_seq"] == 1
+
+
+def test_a_sender_interrupted_twice_leaves_no_gap(printing_app, quick_confirmation, monkeypatch):
+    """Follow the README to the letter, crash after the first reprint, start over.
+
+    The reprint of sheet 1 used to clear the note for all of them. The second
+    run then heard `duplicate` for 2 to 4, which had never come out.
+    """
+    client, printer, _ = printing_app
+    # All four have to be open when the roll ends, however slow this machine is.
+    with monkeypatch.context() as slow:
+        slow.setattr(jobs_module, "CONFIRM_DELAY_SECONDS", 3600.0)
+        for number in (1, 2, 3, 4):
+            send(client, number, f"b-{number}")
+        printer.status = list(OUT_OF_PAPER)
+        assert send(client, 5, "b-5")["error"] == "printer_not_ready"
+    printer.status = list(HEALTHY)
+    assert send(client, 1, "b-1-r2")["ok"] is True
+    quick_confirmation()
+
+    job = client.get("/api/job/b").get_json()["job"]
+    first = (job["confirmed_seq"] or 0) + 1
+    for number in range(first, 6):
+        fresh = number <= job["last_seq"]
+        answer = send(client, number, f"b-{number}-r3" if fresh else f"b-{number}")
+        if answer["error"] == "key_spent":
+            answer = send(client, number, f"b-{number}-r3")
+        assert answer["ok"] is True
+        assert answer["duplicate"] is False
+    # Sheet 1 went out before the fault and once per run, 2 to 4 before the fault
+    # and in the second run, 5 only then.
+    paper = b"".join(printer.jobs)
+    assert [paper.count(f"Sheet {number}".encode()) for number in range(1, 6)] == [3, 2, 2, 2, 1]
+
+    quick_confirmation()
+    job = client.get("/api/job/b").get_json()["job"]
+    assert job["interrupted"] is False
+    assert job["confirmed_seq"] == 5
+
+
+def test_a_retry_of_the_reprint_is_a_duplicate(printing_app):
+    """While sheet 2 is still in doubt, the fresh key of sheet 1 has to lock."""
+    client, printer, _ = printing_app
+    send(client, 1, "b-1")
+    send(client, 2, "b-2")
+    printer.status = list(OUT_OF_PAPER)
+    client.get("/api/printer")
+    printer.status = list(HEALTHY)
+    send(client, 1, "b-1-r2")
+    assert send(client, 1, "b-1-r2")["duplicate"] is True
+    assert send(client, 2, "b-2")["error"] == "key_spent"
+    assert len(printer.jobs) == 3
+
+
+def test_the_last_sheet_can_be_reprinted_after_final(printing_app, quick_confirmation):
+    """The README says so; the service answered 409 job_done."""
+    client, printer, _ = printing_app
+    send(client, 1, "b-1")
+    quick_confirmation()
+    send(client, 2, "b-2", final=True)
+    printer.status = list(OUT_OF_PAPER)
+    client.get("/api/job/b")
+    printer.status = list(HEALTHY)
+
+    assert send(client, 3, "b-3")["error"] == "job_done"
+    again = send(client, 2, "b-2-r2", final=True)
+    assert again["ok"] is True
+    assert again["job"]["done"] is True
+    quick_confirmation()
+    assert client.get("/api/job/b").get_json()["job"]["confirmed_seq"] == 2
+    assert send(client, 2, "b-2-r3")["error"] == "job_done"
+
+
+def test_a_receipt_that_never_fits_gets_no_retry_after(printing_app):
+    """Longer than a whole hour allows: a sender would come back forever."""
+    client, printer, _ = printing_app
+    text = "word " * 4000
+    response = client.post("/api/print", json={"text": text, "size": "large"})
+    body = response.get_json()
+    assert response.status_code == 429
+    assert body["error"] == "budget_exceeded"
+    assert body["length_cm"] > FREE_HOUR_LIMIT_CM
+    assert body["budget"]["retry_after_seconds"] is None
+    assert "Retry-After" not in response.headers
+    assert printer.jobs == []
+    # The way out the message names.
+    announced = {"text": text, "size": "large", "job": "long", "seq": 1}
+    assert client.post("/api/print", json=announced).get_json()["ok"] is True
+
+
+@pytest.mark.parametrize("job", ["book\n", ".", ".."])
+def test_a_job_that_cannot_be_asked_for_is_refused(printing_app, job):
+    """A line feed read along from a file used to open a second job."""
+    client, printer, _ = printing_app
+    response = client.post("/api/print", json={"text": "x", "job": job})
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "bad_request"
+    assert printer.jobs == []
+
+
+@pytest.mark.parametrize("size", ["Large", "", "huge"])
+def test_an_unknown_size_is_refused(printing_app, size):
+    """It used to print at the normal size and report success."""
+    client, printer, _ = printing_app
+    for path in ("/api/print", "/api/preview"):
+        response = client.post(path, json={"text": "x", "size": size})
+        assert response.status_code == 400
+        assert response.get_json()["error"] == "bad_request"
+    assert printer.jobs == []
+
+
+def test_a_program_hears_about_a_heading_that_is_cut_off(printing_app):
+    """It never sees the preview, where the missing words would show."""
+    client, _, _ = printing_app
+    long = {"text": "# " + "x " * 30, "key": "k"}
+    first = client.post("/api/print", json=long).get_json()
+    again = client.post("/api/print", json=long).get_json()
+    assert "59 characters" in first["warning"]
+    assert again["duplicate"] is True
+    assert again["warning"] == first["warning"]
+    assert client.post("/api/print", json={"text": "# short"}).get_json()["warning"] is None
+
+
+def test_a_roll_without_a_job_belongs_to_its_sender(printing_app):
+    """All receipts without a job used to count as one, whoever sent them."""
+    client, printer, state_dir = printing_app
+
+    def post(ip, **body):
+        client.post("/api/print", json=body, headers={"X-Forwarded-For": ip})
+        return printer.jobs[-1].count(b"\x1dV")
+
+    assert post("198.51.100.1", text="one", cut=False) == 0
+    assert post("198.51.100.1", text="two", cut=False) == 0
+    # The separator in front and the receipt's own cut.
+    assert post("198.51.100.2", text="someone else") == 2
+    assert open_roll(state_dir) is None
+
+
+@pytest.mark.parametrize("field", ["key", "job"])
+def test_an_overlong_identifier_does_not_fill_the_record(printing_app, field):
+    """Two dozen of them used to push every earlier record out."""
+    client, _, state_dir = printing_app
+    response = client.post("/api/print", json={"text": "x", field: "k" * 400_000})
+    assert response.status_code == 400
+    lines = (state_dir / AUDIT_FILENAME).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert len(lines[0]) < 1000
+    assert "400000 characters" in json.loads(lines[0])["payload"][field]

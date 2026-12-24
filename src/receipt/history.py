@@ -90,7 +90,9 @@ class History:
             return []
 
         items: list[dict[str, Any]] = []
-        for line in raw.splitlines():
+        # Not splitlines(): that also breaks at U+2028, U+2029 and U+0085, which
+        # json.dumps leaves in the text as they are.
+        for line in raw.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -141,7 +143,8 @@ class History:
         payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_text(payload, encoding="utf-8")
+            # backslashreplace: see Ledger._save() in jobs.py.
+            temporary.write_text(payload, encoding="utf-8", errors="backslashreplace")
             os.replace(temporary, self.path)
         except OSError as exc:
             logger.error("history %s not writable: %s", self.path, exc)

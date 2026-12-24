@@ -145,9 +145,11 @@ Characters CP858 cannot represent are mapped onto their ASCII image before the
 layout runs: en and em dashes to `-`, curly quotes to `"` and `'`, an ellipsis to
 `...`, bullets to `-`, arrows to `->`, fixed width spaces to ordinary ones, and a
 byte order mark disappears. What the code page does cover - umlauts, `«»`, `°`,
-`±`, `€` - is left alone. An emoji has no ASCII image and stays a `?`, which the
-preview shows before any paper is spent. The table is `normalize()` in
-`src/receipt/markup.py`, on the one path both the preview and the print take.
+`±`, `€` - is left alone. An umlaut that arrives as a letter plus a combining mark,
+as in macOS file names, is composed into one character first. An emoji has no
+ASCII image and stays a `?`, which the preview shows before any paper is spent.
+The table is `normalize()` in `src/receipt/markup.py`, on the one path both the
+preview and the print take.
 
 ## Font sizes
 
@@ -344,18 +346,26 @@ never on `message`. Refusals from a reverse proxy in front of the service (502,
 | `stale_preview` | 409 | The `sha` sent does not match the text | Only the web interface sends `sha`; a program leaves it out |
 | `key_conflict` | 409 | `key` already stands for **different** bytes | The key is spent, pick another |
 | `key_spent` | 409 | `key` belongs to a sheet left unconfirmed by a fault | Send that sheet again under a **new** key |
-| `job_done` | 409 | The job was closed with `final` | Start a new job |
-| `printer_not_ready` | 409 | Out of paper, open cover, device fault | Retry later; `printer.reason` says which |
-| `budget_exceeded` | 429 | The hourly or daily contingent is exhausted | Honour `Retry-After`; `budget` gives the numbers |
-| `printer_unreachable` | 502 | The connection to port 9100 failed | Back to step 1. The key stays free, but the sheet **before** it is now doubtful |
+| `job_done` | 409 | The job was closed with `final`. Reprints of sheets it has not confirmed still go through | Start a new job |
+| `printer_not_ready` | 409 | Out of paper, open cover, device fault, or another service that answers the status query in plain text | Retry later; `printer.reason` says which |
+| `budget_exceeded` | 429 | The hourly or daily contingent is exhausted | Honour `Retry-After`; `budget` gives the numbers. Without that header the receipt never fits |
+| `printer_unreachable` | 502 | The connection to port 9100 failed, or something answered the receipt in plain text, as a web server does | Back to step 1. The key stays free, but the sheet **before** it is now doubtful |
 | `job_unknown` | 404 | `GET /api/job/<id>` does not know the job | Start over |
 | `not_found` | 404 | No such path | Check the address |
 | `method_not_allowed` | 405 | Wrong HTTP method | Same |
 | `internal` | 500 | Unexpected fault in the service | Check the log; a retry may help |
-| `ledger_unavailable` | 503 | The job ledger exists but cannot be read; nothing is printed until it can | Ask the operator; keys and budget cannot be vouched for meanwhile |
+| `ledger_unavailable` | 503 | The job ledger exists but cannot be read, or is damaged; nothing is printed until it can | Ask the operator; keys and budget cannot be vouched for meanwhile |
+
+**For the operator:** a damaged `jobs.json` stops all printing, from the browser
+as well, and stays untouched. Repair it, or move it away. Without the file the
+service starts with an empty ledger: every key prints again, open jobs answer
+`job_unknown`, and the paper budget starts at zero. The log names the path and
+what is wrong with it.
 
 Only `budget_exceeded` is about paper. It means "come back later" and carries
-`Retry-After`.
+`Retry-After`. The exception is a receipt that is longer than the whole hourly
+contingent: no waiting makes it fit, so the header is missing. Split it, or
+announce a job.
 
 `Retry-After` is the standard HTTP header in its "integer seconds" form
 (`Retry-After: 1830`), never a date. The same number appears in the body as
@@ -366,10 +376,10 @@ Only `budget_exceeded` is about paper. It means "come back later" and carries
 | Field | Type | Required | Meaning |
 |-------|------|----------|---------|
 | `text` | string | yes | The receipt in the Markdown subset |
-| `size` | string | no | `small`, `normal` (default), `large`; an unknown value falls back to `normal` |
+| `size` | string | no | `small`, `normal` (default), `large`; any other value answers `400 bad_request`, here and in the preview |
 | `sha` | string | no | Binds the job to a preview. **Programs leave it out**; they have none |
 | `key` | string | no | Idempotency key, any characters, at most 128 |
-| `job` | string | no | Job identifier, at most 128 characters from `A-Z a-z 0-9 . _ -` |
+| `job` | string | no | Job identifier, at most 128 characters from `A-Z a-z 0-9 . _ -`, but not `.` or `..` |
 | `seq` | integer >= 0 | no | Number of this receipt inside the job |
 | `sheets` | integer > 0 | no | Declared number of receipts. Read on the **first** receipt of a job only |
 | `cm` | finite number > 0 | no | Declared total extent in centimetres, for information. Recorded on the **first** receipt, binds nothing |
@@ -390,7 +400,7 @@ A successful answer:
   "ok": true, "error": null, "message": "Printed 1234 bytes to …",
   "recorded": true, "cut": "full",
   "sha": "a1b2c3d4", "bytes": 1234, "length_cm": 20.1, "length_cm_text": "20.1",
-  "duplicate": false,
+  "duplicate": false, "warning": null,
   "job": {"id": "book", "sheets": 38, "declared_cm": 800.0,
           "printed_cm": 480.2, "printed_sheets": 24,
           "last_seq": 24, "confirmed_seq": 23, "interrupted": false, "done": false,
@@ -404,6 +414,10 @@ A successful answer:
 status bytes. **`recorded: false`** means the paper is out but the ledger could
 not be written: the key does not protect against a second sheet, and the budget
 never saw this receipt. A sender that ignores it prints twice on the next retry.
+
+`warning` is a sentence when the text does not fit the width: a heading that is
+cut off, or a word that is broken in the middle. The receipt is printed all the
+same. Shorten the heading, or pick a smaller `size`.
 
 ### A book as one continuous roll
 
@@ -449,7 +463,8 @@ paper sits: the cut lands about 2.2 cm behind the last line, and the remaining
 paid **once per job**, not once per receipt.
 
 **When a roll is left standing**, the next receipt that does not belong to the
-same job gets a cut put in front of it automatically. The note lives in
+same job gets a cut put in front of it automatically. Without a `job`, the source
+address decides whose roll it is, as it does for the free contingent. The note lives in
 `roll.json` in the state directory, and the check sits in `send_receipt()` in
 `printer.py` - the shared route to paper - so the command line gets it too. That
 cut is charged to no budget: it follows from an abort, not from the new sender's
@@ -517,28 +532,36 @@ The claim firms up in retrospect. A job carries three pieces of information:
 | `interrupted` | `true` since a fault occurred; while it stands, nothing is confirmed |
 
 A sheet is confirmed when the printer reports healthy **after** it and enough time
-has passed for it to have come out: at least `CONFIRM_DELAY_SECONDS`, and for long
-receipts `length / CONFIRM_SPEED_CM_PER_SECOND`. That happens on the next receipt,
-or on `GET /api/job/<id>`, which reads the state freshly.
+has passed for it to have come out: at least `CONFIRM_DELAY_SECONDS`, and long
+enough to print it and everything the service sent before it, whoever sent that,
+at `CONFIRM_SPEED_CM_PER_SECOND` plus `CONFIRM_SHEET_SECONDS` for each sheet. The
+speed is about half of what a TM-T20IV does, so a confirmation comes late rather
+than early; a slower printer needs a smaller value. That happens on the next
+receipt, or on `GET /api/job/<id>` and `GET /api/printer`, which read the state
+freshly. What the command line prints does not enter this count.
 
 **`confirmed_seq` is a high-water mark**: it says "everything up to here", it only
 rises and never falls, not even when a reprint sets `last_seq` back to a smaller
 number.
 
-A fault (`printer_not_ready`, `printer_unreachable`) sets `interrupted` **only
-when something is open** - that is, when `confirmed_seq` lags behind `last_seq`.
-If the last sheet is already confirmed, or none has been printed, the fault
-cannot have caught one, and the receipt that failed was never charged; no note is
-taken and the job carries on normally once the printer is back.
+A fault sets `interrupted` on **every** job with an open sheet, no matter who runs
+into it: a receipt of that job or of another sender (`printer_not_ready`,
+`printer_unreachable`), or a status query that finds the roll empty or the cover
+open. It does so **only when something is open** - that is, when `confirmed_seq`
+lags behind `last_seq`. If the last sheet is already confirmed, or none has been
+printed, the fault cannot have caught one, and the receipt that failed was never
+charged; no note is taken and the job carries on normally once the printer is
+back.
 
 While the note stands it breaks the chain of evidence: after the paper is
 replaced the device may well print the rest of its buffer, so a healthy report
-says nothing about the torn sheet. The
-note clears once the sender **picks the doubtful sheet back up**, that is, prints
-again at or below `last_seq` - and nothing older is confirmed by that. If it
-prints straight past instead, `interrupted` stands and `confirmed_seq` freezes: a
-job that stays visibly unconfirmed is more honest than a high-water mark that
-covers the skipped sheet.
+says nothing about the torn sheet. The note clears once the sender has printed
+**every doubtful sheet again**, each under its own `seq`. A reprint settles the
+doubt about its own number and no other. If the sender prints straight past a
+doubtful sheet instead, `interrupted` stands and `confirmed_seq` freezes: a job
+that stays visibly unconfirmed is more honest than a high-water mark that covers
+the skipped sheet. A doubtful sheet that went out without a `seq` cannot be named
+by a reprint; the next receipt of the job clears it.
 
 **A receipt that failed with a 502 was never charged**: its key stays free and
 `last_seq` and the budget are unchanged. The doubtful sheet is therefore not that
@@ -596,8 +619,15 @@ number.
 
 **Numbers below `last_seq` are explicitly allowed.** The service accepts them,
 `last_seq` falls back to the reprinted number (it is the sheet sent last, not the
-highest one) and `confirmed_seq` does not, being a high-water mark. That reprint
-is also what clears `interrupted` and restarts the chain of evidence.
+highest one) and `confirmed_seq` does not, being a high-water mark. These reprints
+are also what clears `interrupted` and restarts the chain of evidence.
+
+**If the sender breaks off in the middle of the reprints**, the same rule applies
+again. `last_seq` may then be smaller than the highest doubtful number, but
+`interrupted` is still `true`, and the normal key of a sheet still in doubt
+answers `409 key_spent`: send that sheet under a fresh key and go on.
+
+A job closed with `final` takes these reprints too. It refuses new sheets.
 
 ### Running a large job
 
@@ -609,13 +639,17 @@ is also what clears `interrupted` and restarts the chain of evidence.
    on the first one also sheets and cm
      ok true,  duplicate false -> continue (check `recorded`)
      ok true,  duplicate true  -> it was already there, continue
-     429 budget_exceeded       -> sleep for Retry-After, repeat the same call
+     429 budget_exceeded       -> sleep for Retry-After, repeat the same call;
+                                  without that header, do not repeat
      409 printer_not_ready     -> have paper loaded, then back to step 1
      409 key_spent             -> send that sheet again under a new key
      502 printer_unreachable   -> back to step 1: the sheet before it is doubtful
      400 / 409 key_conflict    -> a bug in the sender, do not repeat
 3. Send the last receipt with final: true
-4. GET  /api/job/<id> -> confirmed_seq equal to the last number means it is all out
+4. GET  /api/job/<id>
+     confirmed_seq equal to the last number -> it is all out
+     interrupted true                       -> back to step 1; final does not stand in the way
+     otherwise                              -> still printing, ask again in a few seconds
 ```
 
 ```bash

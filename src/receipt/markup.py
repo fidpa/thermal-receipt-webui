@@ -32,6 +32,7 @@ blank line on the paper.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from .layout import Emphasis, Receipt, Segment, Size
 
@@ -120,6 +121,8 @@ def normalize(text: str) -> str:
 
     Line endings are unified - browsers send breaks from a <textarea> as CRLF,
     and without normalizing them the paragraph split finds no boundary.
+    A letter followed by a combining mark, the way macOS file names spell an
+    umlaut, becomes the single character CP858 knows.
     Typographic characters are mapped onto their ASCII image, because CP858 does
     not know them and the encoder would otherwise print a '?'. Control
     characters other than the line feed are removed, a tab becomes a space.
@@ -135,7 +138,9 @@ def normalize(text: str) -> str:
         Text with unified line endings and printable characters.
     """
     unified = text.replace("\r\n", "\n").replace("\r", "\n")
-    return unified.translate(_TRANSLATION)
+    # Composed first, so the table sees single characters. NFC rather than NFKC:
+    # the latter would also rewrite characters CP858 has, such as a superscript 2.
+    return unicodedata.normalize("NFC", unified).translate(_TRANSLATION)
 
 
 def inline(text: str, base: Emphasis | None = None) -> list[Segment]:
@@ -187,6 +192,43 @@ def longest_word(text: str) -> int:
     # gets printed.
     plain = "".join(piece for piece, _ in inline(normalize(text)))
     return max((len(word) for word in plain.split()), default=0)
+
+
+def longest_heading(text: str) -> int:
+    """Length of the longest heading.
+
+    A heading stays on one line, so whatever exceeds the receipt is cut off.
+
+    Args:
+        text: Input text.
+
+    Returns:
+        Character count of the longest heading, 0 when there is none.
+    """
+    headings = (HEADING.match(line) for line in normalize(text).split("\n"))
+    return max((len(match.group(2).strip()) for match in headings if match), default=0)
+
+
+def width_warning(text: str, cols: int) -> str | None:
+    """Say what of a text does not fit the width of the receipt.
+
+    Args:
+        text: Input text.
+        cols: Column count of the receipt.
+
+    Returns:
+        A sentence for a person, or None when everything fits.
+    """
+    warnings = []
+    heading = longest_heading(text)
+    if heading > cols:
+        warnings.append(f"One heading is {heading} characters long and is cut off after {cols}.")
+    word = longest_word(text)
+    if word > cols:
+        warnings.append(
+            f"One word is {word} characters long, more than this receipt's {cols} columns."
+        )
+    return " ".join(warnings) or None
 
 
 def from_text(text: str, title: str = "", size: Size | None = None, cut: str = "full") -> Receipt:

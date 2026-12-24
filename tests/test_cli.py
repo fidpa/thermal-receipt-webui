@@ -100,6 +100,19 @@ def test_a_preview_does_not_fall_back_to_the_printer(tmp_path, monkeypatch, fake
     assert fake_printer.jobs == []
 
 
+def test_a_title_that_is_cut_off_is_mentioned(tmp_path, monkeypatch, fake_printer, caplog):
+    """A script never looks at the paper."""
+    monkeypatch.setenv("RECEIPT_PRINTER", f"127.0.0.1:{fake_printer.port}")
+    monkeypatch.setenv("RECEIPT_STATE_DIR", str(tmp_path))
+    argv = ["receipt.cli", "-", "--text", "a note", "--title", "t" * 47 + " end"]
+    monkeypatch.setattr(sys, "argv", argv)
+    # main() resets the handlers of the root logger, caplog's among them.
+    monkeypatch.setattr("receipt.cli.logging.basicConfig", lambda **_: None)
+
+    assert main() == 0
+    assert "cut off after 48" in caplog.text
+
+
 def test_a_printer_out_of_paper_is_refused(tmp_path, monkeypatch, fake_printer):
     """The command line asks before it sends, as the web interface does."""
     fake_printer.status = list(OUT_OF_PAPER)

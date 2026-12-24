@@ -25,8 +25,20 @@ FILENAME = "audit.jsonl"
 # files, nothing older is kept - a service without an upper bound eventually
 # fills the state directory.
 MAX_BYTES = 5_000_000
+# What a record keeps of a single value. A refused key arrives here at whatever
+# length the sender chose; written out in full, two dozen of them would push
+# every earlier record out of both files. Valid keys and job identifiers are
+# shorter (MAX_KEY_CHARS in web.py) and stay whole.
+MAX_VALUE_CHARS = 200
 
 logger = logging.getLogger(__name__)
+
+
+def _clipped(value: Any) -> Any:
+    """Cut a text that is too long for a record and say how long it was."""
+    if isinstance(value, str) and len(value) > MAX_VALUE_CHARS:
+        return f"{value[:MAX_VALUE_CHARS]}... ({len(value)} characters)"
+    return value
 
 
 class Audit:
@@ -69,20 +81,21 @@ class Audit:
         record: dict[str, Any] = {
             "ts": int(now),
             "iso": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "src_ip": src_ip,
+            "src_ip": _clipped(src_ip),
             "method": method,
             "path": path,
             "event": event,
             "result": result,
         }
         if payload is not None:
-            record["payload"] = payload
+            record["payload"] = {name: _clipped(value) for name, value in payload.items()}
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._roll()
-                with self.path.open("a", encoding="utf-8") as handle:
+                # backslashreplace: see Ledger._save() in jobs.py.
+                with self.path.open("a", encoding="utf-8", errors="backslashreplace") as handle:
                     handle.write(line + "\n")
             except OSError as exc:
                 logger.error("record %s not writable: %s", self.path, exc)

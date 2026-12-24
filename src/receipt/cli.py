@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .history import FILENAME, History, default_state_dir
 from .layout import DEFAULT_SIZE, SIZES
-from .markup import from_text
+from .markup import from_text, width_warning
 from .preview import paper_cm, render
 from .printer import parse_target, read_status, send_receipt
 from .samples import SAMPLES
@@ -120,10 +120,14 @@ def main() -> int:
             logger.error("no text received (neither --text nor stdin)")
             return 1
         data = from_text(text, args.title, SIZES[args.size]).data
+        warning = width_warning(f"# {args.title}\n\n{text}", SIZES[args.size].cols)
+        if warning:
+            logger.warning("%s", warning)
     else:
         data = SAMPLES[args.sample]().data
 
     ok = True
+    status = None
     if args.preview:
         ok = write_preview(data, args.preview) and ok
     if host:
@@ -135,7 +139,7 @@ def main() -> int:
         if status is not None and not status.ready:
             logger.error("printer %s not ready: %s", host, status.reason)
             return 1
-    if host and send_receipt(host, data, port):
+    if host and send_receipt(host, data, port, check_reply=status is None):
         # Into the same history as the interface, so there is one list of what
         # came out of the device. Free text only: a sample receipt is built from
         # calls, not from text a reprint could repeat.

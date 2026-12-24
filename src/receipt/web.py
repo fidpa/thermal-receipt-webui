@@ -41,7 +41,7 @@ from . import audit, jobs
 from .history import FILENAME, History, default_state_dir
 from .jobs import Ledger, LedgerUnavailableError
 from .layout import DEFAULT_SIZE, SIZES
-from .markup import from_text, longest_word
+from .markup import from_text, width_warning
 from .preview import DPI, TooLongError, paper_cm, render
 from .printer import is_reachable, parse_target, read_status, send_receipt
 
@@ -70,8 +70,9 @@ MAX_KEY_CHARS = 128
 # never reopens.
 REFUSAL_STATUS = {"budget_exceeded": 429, "job_done": 409}
 # A job identifier appears in the path of /api/job/<id>; a slash in it would be
-# unreachable from there.
-JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+# unreachable from there, and so would '.' and '..', which clients resolve before
+# they send the request. Used with fullmatch(): a '$' lets a trailing line feed by.
+JOB_ID_PATTERN = re.compile(r"(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
 # Error keys and messages for the refusals Flask itself produces. Werkzeug's own
 # descriptions tell a sender nothing the key does not already say.
 HTTP_ERRORS = {
@@ -225,16 +226,19 @@ def cut_mode(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def size_key(value: object) -> str:
-    """Validate a size key coming in over the network.
+def size_key(payload: dict[str, Any]) -> str | None:
+    """Read the `size` field as a key from SIZES.
 
     Args:
-        value: Whatever the browser sent.
+        payload: The JSON body of the request.
 
     Returns:
-        A key from SIZES; the normal size for anything else.
+        The key, the normal size when the field is missing; None for an invalid
+        value. Falling back there as well would print 'Large' at the normal size
+        and call it a success.
     """
-    return value if isinstance(value, str) and value in SIZES else DEFAULT_SIZE
+    value = payload.get("size", DEFAULT_SIZE)
+    return value if isinstance(value, str) and value in SIZES else None
 
 
 def client_ip() -> str:
@@ -474,13 +478,17 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
         """Render the entered text as an image of the real byte stream."""
         payload = json_object()
         text = text_field(payload, "text")
-        size = size_key(payload.get("size"))
-        cols = SIZES[size].cols
+        size = size_key(payload)
         cut = cut_mode(payload)
         if cut is None:
             return answer(
                 False, "Field 'cut' has an invalid value.", error="bad_request", status=400
             )
+        if size is None:
+            return answer(
+                False, "Field 'size' has an invalid value.", error="bad_request", status=400
+            )
+        cols = SIZES[size].cols
 
         if not text.strip():
             return answer(True, empty=True, size=size, cols=cols)
@@ -496,7 +504,6 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
             return answer(
                 False, too_much_paper_message(error), error="too_long", status=413, empty=True
             )
-        overlong = longest_word(text)
         return answer(
             True,
             empty=False,
@@ -508,11 +515,7 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
             length_cm_text=f"{length_cm:.1f}",
             bytes=len(data),
             sha=fingerprint(data),
-            warning=(
-                f"One word is {overlong} characters long, more than this receipt's {cols} columns."
-                if overlong > cols
-                else None
-            ),
+            warning=width_warning(text, cols),
         )
 
     @app.post("/api/print")
@@ -521,7 +524,7 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
         payload = json_object()
         text = text_field(payload, "text")
         expected = text_field(payload, "sha")
-        size = size_key(payload.get("size"))
+        size = size_key(payload)
         key = text_field(payload, "key")
         job_id = text_field(payload, "job")
         seq = int_field(payload, "seq")
@@ -554,6 +557,10 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
         offender = type_complaint(payload)
         if offender:
             return refuse(f"Field '{offender}' has the wrong type.", "bad_request", 400)
+        if size is None:
+            return refuse(
+                f"Field 'size' has to be one of {', '.join(sorted(SIZES))}.", "bad_request", 400
+            )
         for name, value in (("key", key), ("job", job_id)):
             if len(value) > MAX_KEY_CHARS:
                 return refuse(
@@ -561,9 +568,10 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
                     "bad_request",
                     400,
                 )
-        if job_id and not JOB_ID_PATTERN.match(job_id):
+        if job_id and not JOB_ID_PATTERN.fullmatch(job_id):
             return refuse(
-                "A job identifier may hold only letters, digits, dot, hyphen and underscore.",
+                "A job identifier may hold only letters, digits, dot, hyphen and underscore, "
+                "and must not be '.' or '..'.",
                 "bad_request",
                 400,
             )
@@ -595,6 +603,9 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
         except TooLongError as error:
             return refuse(too_much_paper_message(error), "too_long", 413)
         printer_port = app.config["PRINTER_PORT"]
+        # A program never sees the preview, so it hears about a heading that is
+        # cut off here.
+        warning = width_warning(text, SIZES[size].cols)
 
         with app.config["PRINT_LOCK"]:
             if key:
@@ -609,16 +620,7 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
                     )
                 if known:
                     state_of_job = ledger.job(known["job"]) if known["job"] else None
-                    doubtful = (
-                        state_of_job is not None
-                        and state_of_job.get("interrupted")
-                        and known["seq"] is not None
-                        and (
-                            state_of_job.get("confirmed_seq") is None
-                            or known["seq"] > state_of_job["confirmed_seq"]
-                        )
-                    )
-                    if doubtful:
+                    if jobs.is_doubtful(state_of_job, known["seq"]):
                         # The sheet went out but was never confirmed, and a fault
                         # happened in between. A silent duplicate would leave
                         # exactly the gap confirmed_seq exists to prevent.
@@ -646,11 +648,12 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
                         length_cm=known["length_cm"],
                         length_cm_text=f"{known['length_cm']:.1f}",
                         duplicate=True,
+                        warning=warning,
                         job=job_view(ledger.job(job_id)) if job_id else None,
                     )
 
             refusal = ledger.check(
-                ip=source, job_id=job_id, length_cm=length_cm, declared_cm=declared_cm
+                ip=source, job_id=job_id, seq=seq, length_cm=length_cm, declared_cm=declared_cm
             )
             if refusal is not None:
                 response, status = refuse(
@@ -667,25 +670,33 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
             # The printer says before the send whether there is paper at all. It
             # does not say whether the previous receipt came out whole - that
             # answer comes with the next receipt or at /api/job.
+            asked_at = time.time()
             state = read_status(printer_host, printer_port)
             if state is not None and not state.ready:
-                # The sheet this job sent last may be hanging out half printed;
-                # from now on no healthy report confirms anything until the
-                # sender has printed again.
-                ledger.fault(job_id)
+                # The sheets sent last, by whichever job, may be hanging out half
+                # printed; from now on no healthy report confirms them until
+                # their sender has printed them again.
+                ledger.fault()
                 return refuse(state.reason, "printer_not_ready", 409, printer=state.as_dict())
 
             sent = send_receipt(
                 printer_host,
                 data,
                 printer_port,
-                owner=job_id,
+                # Without a job the source address decides, as it does for the free
+                # contingent. A job identifier holds no colon, so the two never meet.
+                owner=job_id or f"ip:{source}",
                 leaves_open=cut == "none",
+                check_reply=state is None,
                 state_dir=directory,
             )
             if not sent:
-                ledger.fault(job_id)
-                return refuse(f"Printer {printer_host} unreachable.", "printer_unreachable", 502)
+                ledger.fault()
+                return refuse(
+                    f"Printer {printer_host} unreachable, or something else answers there.",
+                    "printer_unreachable",
+                    502,
+                )
 
             job, recorded = ledger.commit(
                 ip=source,
@@ -698,6 +709,7 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
                 length_cm=length_cm,
                 final=final,
                 printer_ready=state is not None and state.ready,
+                seen_at=asked_at,
             )
             if record:
                 app.config["HISTORY"].add(text, size)
@@ -739,6 +751,7 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
             length_cm=round(length_cm, 1),
             length_cm_text=f"{length_cm:.1f}",
             duplicate=False,
+            warning=warning,
             job=job_view(job),
             printer=state.as_dict() if state else None,
         )
@@ -760,7 +773,15 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
                 budget=app.config["LEDGER"].budget(client_ip()),
             )
 
+        asked_at = time.time()
         state = read_status(printer_host, printer_port)
+        if state is not None:
+            # The interface asks here regularly, so this is often the only look
+            # that catches an empty roll before somebody reloads it.
+            if state.ready:
+                app.config["LEDGER"].healthy(now=asked_at)
+            else:
+                app.config["LEDGER"].fault(now=asked_at)
         reachable = state is not None or is_reachable(printer_host, printer_port)
         return answer(
             True,
@@ -789,7 +810,7 @@ def create_app(printer: str | None = None, state_dir: Path | None = None) -> Fla
         asked_at = time.time()
         state = read_status(printer_host, app.config["PRINTER_PORT"]) if printer_host else None
         ledger: Ledger = app.config["LEDGER"]
-        job = ledger.job(job_id, printer_ready=state is not None and state.ready, now=asked_at)
+        job = ledger.job(job_id, printer_ready=state.ready if state else None, now=asked_at)
         if job is None:
             return answer(False, f"Job {job_id} is unknown.", error="job_unknown", status=404)
         return answer(

@@ -8,6 +8,7 @@ Time is passed in explicitly everywhere, so none of these tests has to wait.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import datetime
@@ -20,8 +21,10 @@ from receipt.jobs import (
     HOUR_SECONDS,
     JOB_DAY_LIMIT_CM,
     Ledger,
+    LedgerUnavailableError,
     _seconds_to_midnight,
     confirm_delay,
+    is_doubtful,
 )
 
 
@@ -44,6 +47,7 @@ def charge(ledger, *, cm, ip="198.51.100.9", job_id="", key="", seq=None, now=No
         length_cm=cm,
         final=rest.get("final", False),
         printer_ready=rest.get("printer_ready", True),
+        seen_at=rest.get("seen_at"),
         now=now,
     )
     return job
@@ -235,11 +239,21 @@ def test_an_unknown_job_is_none(ledger):
     assert ledger.job("never-existed") is None
 
 
-def test_a_broken_file_does_not_stop_the_printing(ledger):
-    """The ledger is a guard rail, not a gate; a corrupt file starts over."""
-    ledger.path.write_text("{not json", encoding="utf-8")
-    assert ledger.recall("anything") is None
-    assert ledger.check(ip="203.0.113.1", job_id="", length_cm=10.0, declared_cm=None) is None
+@pytest.mark.parametrize(
+    "content",
+    [b"{not json", b"", b'{"version": 1, "keys": \xff}', b"[]", b'{"version": 2}'],
+    ids=["cut-short", "empty", "not-utf-8", "list", "other-version"],
+)
+def test_a_damaged_file_stops_the_printing_and_stays(ledger, content):
+    """Starting over would forget every key, and the next print overwrite the rest."""
+    ledger.path.write_bytes(content)
+    with pytest.raises(LedgerUnavailableError):
+        ledger.recall("anything")
+    with pytest.raises(LedgerUnavailableError):
+        ledger.check(ip="203.0.113.1", job_id="", length_cm=10.0, declared_cm=None)
+    with pytest.raises(LedgerUnavailableError):
+        ledger.fault()
+    assert ledger.path.read_bytes() == content
 
 
 def test_expired_jobs_and_keys_fall_out(ledger):
@@ -279,7 +293,7 @@ def test_a_fault_stops_every_later_confirmation(ledger):
     now = time.time()
     charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
     charge(ledger, cm=10.0, job_id="book", seq=2, now=now + 10)
-    ledger.fault("book", now=now + 12)
+    ledger.fault(now=now + 12)
 
     job = ledger.job("book", printer_ready=True, now=now + 600)
     assert job["interrupted"] is True
@@ -292,7 +306,7 @@ def test_printing_again_clears_the_fault_without_confirming_the_doubtful_sheet(l
     now = time.time()
     charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
     charge(ledger, cm=10.0, job_id="book", seq=2, now=now + 10)
-    ledger.fault("book", now=now + 12)
+    ledger.fault(now=now + 12)
 
     # The sender reprints the doubtful sheet 2 under a fresh key.
     job = charge(ledger, cm=10.0, job_id="book", seq=2, key="b-2-r2", now=now + 600)
@@ -305,8 +319,7 @@ def test_printing_again_clears_the_fault_without_confirming_the_doubtful_sheet(l
 
 def test_a_fault_on_a_job_that_does_not_exist_is_harmless(ledger):
     """The printer can be out of paper before a job has ever printed."""
-    ledger.fault("never-started")
-    ledger.fault("")
+    ledger.fault()
     assert ledger.job("never-started") is None
 
 
@@ -384,7 +397,7 @@ def test_printing_past_a_doubtful_sheet_freezes_the_confirmation(ledger):
     """
     now = time.time()
     charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
-    ledger.fault("book", now=now + 5)
+    ledger.fault(now=now + 5)
 
     # The sender ignores step 1 and prints on.
     charge(ledger, cm=10.0, job_id="book", seq=2, now=now + 10)
@@ -398,7 +411,7 @@ def test_resuming_at_the_doubtful_sheet_clears_the_note(ledger):
     """Picking the sheet back up is what restarts the chain of evidence."""
     now = time.time()
     charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
-    ledger.fault("book", now=now + 5)
+    ledger.fault(now=now + 5)
 
     job = charge(ledger, cm=10.0, job_id="book", seq=1, key="b-1-r2", now=now + 10)
     assert job["interrupted"] is False
@@ -453,7 +466,7 @@ def test_a_fault_with_nothing_open_leaves_no_note(ledger):
     # A status query confirms sheet 2: from here everything sent is accounted for.
     assert ledger.job("book", printer_ready=True, now=now + 20)["confirmed_seq"] == 2
 
-    ledger.fault("book", now=now + 25)
+    ledger.fault(now=now + 25)
     job = ledger.job("book", now=now + 25)
     assert job["interrupted"] is False
     assert job["confirmed_seq"] == 2
@@ -463,7 +476,7 @@ def test_a_fault_before_the_first_sheet_leaves_no_note(ledger):
     """Out of paper at sheet 1 has nothing to cast doubt on."""
     now = time.time()
     charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
-    ledger.fault("other", now=now)
+    ledger.fault(now=now)
     assert ledger.job("other") is None
 
 
@@ -472,7 +485,218 @@ def test_a_fault_with_an_unconfirmed_sheet_still_takes_the_note(ledger):
     now = time.time()
     charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
     charge(ledger, cm=10.0, job_id="book", seq=2, now=now + 10)
-    ledger.fault("book", now=now + 12)
+    ledger.fault(now=now + 12)
     job = ledger.job("book", printer_ready=True, now=now + 60)
     assert job["interrupted"] is True
     assert job["confirmed_seq"] == 1
+
+
+@pytest.mark.parametrize("sender_of_the_long_one", ["book", "other", ""])
+def test_a_short_sheet_waits_for_the_long_one_in_front(ledger, sender_of_the_long_one):
+    """The printer works through its buffer in order, whoever filled it.
+
+    480 cm are given 49 seconds. Counting only the 4 cm sent last confirmed both
+    after three.
+    """
+    now = time.time()
+    charge(ledger, cm=480.0, job_id=sender_of_the_long_one, seq=1, now=now)
+    charge(ledger, cm=4.0, job_id="book", seq=2, now=now)
+    assert ledger.job("book", printer_ready=True, now=now + 47)["confirmed_seq"] is None
+    assert ledger.job("book", printer_ready=True, now=now + 51)["confirmed_seq"] == 2
+
+
+def test_a_stack_of_short_receipts_takes_a_second_each(ledger):
+    """Spin-up and cut cost more than the paper of a 4 cm receipt.
+
+    Counting centimetres alone, ten of them were through after four seconds.
+    """
+    now = time.time()
+    for number in range(1, 11):
+        charge(ledger, cm=4.0, job_id="stack", seq=number, now=now)
+    assert ledger.job("stack", printer_ready=True, now=now + 10)["confirmed_seq"] == 7
+    assert ledger.job("stack", printer_ready=True, now=now + 15)["confirmed_seq"] == 10
+
+
+def test_sheets_sent_back_to_back_are_confirmed_one_by_one(ledger):
+    """Otherwise a sender that never pauses has nothing confirmed until the end."""
+    now = time.time()
+    for number in (1, 2, 3):
+        charge(ledger, cm=100.0, job_id="book", seq=number, now=now)
+    seen = [
+        ledger.job("book", printer_ready=True, now=now + seconds)["confirmed_seq"]
+        for seconds in (10, 12, 23, 34)
+    ]
+    assert seen == [None, 1, 2, 3]
+
+
+def test_a_reprint_waits_for_what_is_left_in_the_buffer(ledger):
+    """With paper again the printer first prints what it still has."""
+    now = time.time()
+    charge(ledger, cm=200.0, job_id="book", seq=1, now=now)
+    ledger.fault(now=now + 5)
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=now + 600)
+    assert ledger.job("book", printer_ready=True, now=now + 620)["confirmed_seq"] is None
+    assert ledger.job("book", printer_ready=True, now=now + 624)["confirmed_seq"] == 1
+
+
+def test_a_fault_concerns_every_job_with_an_open_sheet(ledger):
+    """The roll does not know whose sheet it ends under."""
+    now = time.time()
+    charge(ledger, cm=10.0, job_id="done", seq=1, now=now)
+    charge(ledger, cm=10.0, job_id="a", seq=1, now=now + 10)
+    charge(ledger, cm=10.0, job_id="b", seq=1, now=now + 10)
+    ledger.fault(now=now + 11)
+    states = {name: ledger.job(name, now=now + 11)["interrupted"] for name in ("done", "a", "b")}
+    assert states == {"done": False, "a": True, "b": True}
+
+
+def test_a_reprint_settles_its_own_sheet_only(ledger):
+    """Three sheets in doubt need three reprints, not one."""
+    now = time.time()
+    for number in (1, 2, 3):
+        charge(ledger, cm=10.0, job_id="book", seq=number, now=now)
+    ledger.fault(now=now + 1)
+
+    job = charge(ledger, cm=10.0, job_id="book", seq=2, now=now + 60)
+    assert [is_doubtful(job, number) for number in (1, 2, 3)] == [True, False, True]
+    charge(ledger, cm=10.0, job_id="book", seq=4, now=now + 70)
+    job = ledger.job("book", printer_ready=True, now=now + 130)
+    assert job["interrupted"] is True
+    assert job["confirmed_seq"] is None
+
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=now + 140)
+    assert charge(ledger, cm=10.0, job_id="book", seq=3, now=now + 150)["interrupted"] is False
+    # 2 and 4 came out in the meantime, but 3 is still on its way.
+    assert ledger.job("book", printer_ready=True, now=now + 151)["confirmed_seq"] == 2
+    assert ledger.job("book", printer_ready=True, now=now + 200)["confirmed_seq"] == 4
+
+
+def test_a_doubtful_sheet_does_not_expire_while_its_job_lives(ledger):
+    """Dropping it after a week would let the mark step over the gap."""
+    start = time.time()
+    day = 24 * 3600
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=start)
+    ledger.fault(now=start + 1)
+    for number in (2, 3, 4):
+        charge(ledger, cm=10.0, job_id="book", seq=number, now=start + number * 3 * day)
+    job = ledger.job("book", printer_ready=True, now=start + 12 * day + 60)
+    assert job["interrupted"] is True
+    assert job["confirmed_seq"] is None
+
+
+def test_a_second_copy_of_a_confirmed_sheet_opens_nothing(ledger):
+    """The mark covers its number; a fault under the copy leaves no gap."""
+    now = time.time()
+    for number in (1, 2):
+        charge(ledger, cm=10.0, job_id="book", seq=number, now=now + number)
+    assert ledger.job("book", printer_ready=True, now=now + 60)["confirmed_seq"] == 2
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=now + 70)
+    ledger.fault(now=now + 71)
+    assert ledger.job("book", now=now + 71)["interrupted"] is False
+
+
+@pytest.mark.parametrize("next_seq", [None, 1])
+def test_a_doubtful_sheet_without_a_number_is_settled_by_the_next_print(ledger, next_seq):
+    """Nothing can name it, so waiting for its reprint would freeze the job."""
+    now = time.time()
+    charge(ledger, cm=10.0, job_id="book", now=now)
+    ledger.fault(now=now + 1)
+    assert ledger.job("book", now=now + 1)["interrupted"] is True
+    job = charge(ledger, cm=10.0, job_id="book", seq=next_seq, now=now + 60)
+    assert job["interrupted"] is False
+
+
+def test_a_closed_job_still_takes_the_reprint_of_an_open_sheet(ledger):
+    """'final' goes out before anyone knows whether the last sheet made it."""
+    now = time.time()
+
+    def refusal(seq):
+        return ledger.check(
+            ip="203.0.113.1", job_id="book", length_cm=10.0, declared_cm=None, seq=seq, now=now
+        )
+
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
+    charge(ledger, cm=10.0, job_id="book", seq=2, final=True, now=now + 10)
+    ledger.fault(now=now + 11)
+    assert refusal(2) is None
+    assert refusal(1).code == "job_done"
+    assert refusal(3).code == "job_done"
+
+    assert charge(ledger, cm=10.0, job_id="book", seq=2, now=now + 60)["done"] is True
+    assert ledger.job("book", printer_ready=True, now=now + 120)["confirmed_seq"] == 2
+    assert refusal(2).code == "job_done"
+
+
+def test_an_answer_from_before_the_fault_confirms_nothing(ledger):
+    """Status queries overlap: one may be asked first and noted last."""
+    now = time.time()
+    charge(ledger, cm=200.0, job_id="book", seq=1, now=now)
+    ledger.fault(now=now + 30)
+    ledger.healthy(now=now + 29)
+    # Still standing, so the buffer has not started to empty: 21 s and more from the next send.
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=now + 60)
+    assert ledger.job("book", printer_ready=True, now=now + 80)["confirmed_seq"] is None
+
+
+def test_a_fault_while_a_sheet_goes_out_catches_that_sheet(ledger):
+    """Asked at 10, empty roll seen by another request at 11, charged at 12.
+
+    The fault at 5 is over by then; it is the one at 11 that counts.
+    """
+    now = time.time()
+    ledger.fault(now=now + 5)
+    ledger.fault(now=now + 11)
+    job = charge(ledger, cm=10.0, job_id="book", seq=1, seen_at=now + 10, now=now + 12)
+    assert job["interrupted"] is True
+    assert ledger.job("book", printer_ready=True, now=now + 60)["confirmed_seq"] is None
+
+
+def test_polling_a_healthy_printer_does_not_write_the_file(ledger):
+    """The interface asks all day long."""
+    now = time.time()
+    charge(ledger, cm=10.0, job_id="book", seq=1, now=now)
+    ledger.healthy(now=now + 60)
+    before = ledger.path.stat().st_ino, ledger.path.stat().st_mtime_ns
+    ledger.healthy(now=now + 120)
+    assert (ledger.path.stat().st_ino, ledger.path.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_a_job_written_by_0_1_2_keeps_its_doubt(ledger, interrupted):
+    """An update in the middle of a book must not lose the note."""
+    now = time.time()
+    keys = {
+        f"k{seq}": {"job": "book", "seq": seq, "sha": "abcd1234", "at_ts": now} for seq in (1, 2, 3)
+    }
+    job = {
+        "id": "book",
+        "printed_cm": 30.0,
+        "printed_sheets": 3,
+        "last_seq": 3,
+        "last_ts": now,
+        "last_cm": 10.0,
+        "confirmed_seq": 1,
+        "interrupted": interrupted,
+        "done": False,
+        "updated_ts": now,
+    }
+    ledger.path.write_text(json.dumps({"version": 1, "jobs": {"book": job}, "keys": keys}))
+
+    loaded = ledger.job("book", printer_ready=True, now=now + 60)
+    assert [is_doubtful(loaded, seq) for seq in (1, 2, 3)] == [False, interrupted, interrupted]
+    assert loaded["interrupted"] is interrupted
+    assert loaded["confirmed_seq"] == (1 if interrupted else 3)
+
+
+def test_a_receipt_longer_than_the_hour_is_not_put_off(ledger):
+    """It never fits, so a time to come back would be a promise nobody keeps."""
+    now = time.time()
+    refusal = ledger.check(
+        ip="198.51.100.9",
+        job_id="",
+        length_cm=FREE_HOUR_LIMIT_CM + 1,
+        declared_cm=None,
+        now=now,
+    )
+    assert refusal.code == "budget_exceeded"
+    assert refusal.retry_after_seconds is None

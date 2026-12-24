@@ -113,6 +113,22 @@ def test_characters_cp858_has_are_left_alone():
     assert normalize(unchanged) == unchanged
 
 
+def test_decomposed_umlauts_print_like_composed_ones():
+    """macOS file names carry an umlaut as a letter plus a combining mark."""
+    composed = "K\u00f6ln \u00c4\u00d6\u00dc \u00e4\u00f6\u00fc caf\u00e9"
+    decomposed = "Ko\u0308ln A\u0308O\u0308U\u0308 a\u0308o\u0308u\u0308 cafe\u0301"
+    receipt = from_text(decomposed, title=decomposed)
+    assert receipt.data == from_text(composed, title=composed).data
+    assert composed in printed_lines(receipt.data)
+    # The warning about over-long words counts printed characters, not marks.
+    assert longest_word("o\u0308" * 30) == 30
+
+
+def test_composition_runs_before_the_replacements():
+    """A decomposed not-equal sign has to find its entry in the table."""
+    assert normalize("a =\u0338 b") == "a != b"
+
+
 def test_everything_normalized_survives_the_code_page():
     """The mapping is worthless if its own output cannot be encoded."""
     from receipt.markup import _REPLACEMENTS

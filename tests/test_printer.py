@@ -10,9 +10,18 @@ query that never leaves the process proves nothing about the protocol.
 
 from __future__ import annotations
 
+import socketserver
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler
+
+import pytest
 from conftest import COVER_OPEN, HEALTHY, OUT_OF_PAPER
 
+from receipt import printer as printer_module
+from receipt.cli import main
 from receipt.printer import decode_status, is_reachable, read_status
+from receipt.web import create_app
 
 # Read off a TM-T20IV on 19.09.2026: the device answers all four levels.
 MEASURED = [0x16, 0x12, 0x12, 0x12]
@@ -91,6 +100,79 @@ def test_the_status_survives_the_wire(fake_printer):
 
     fake_printer.status = list(HEALTHY)
     assert is_reachable("127.0.0.1", fake_printer.port) is True
+
+
+class Banner(socketserver.BaseRequestHandler):
+    """A service that speaks first, as SSH and mail servers do."""
+
+    def handle(self):
+        self.request.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+        while self.request.recv(4096):
+            pass
+
+
+class Dialect(socketserver.BaseRequestHandler):
+    """A printer that reports its state in bytes this project does not know."""
+
+    def handle(self):
+        self.request.sendall(b"\x10\x00\x00\x0f")
+        while self.request.recv(4096):
+            pass
+
+
+class QuietHTTP(BaseHTTPRequestHandler):
+    """A web server: silent until it has a whole line, then an error page."""
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def service(monkeypatch):
+    """Start one of the services above on the loopback interface."""
+    monkeypatch.setattr(printer_module, "STATUS_TIMEOUT_SECONDS", 0.2)
+    servers = []
+
+    def start(handler):
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        # The code under test hangs up on these services; that is no error here.
+        server.handle_error = lambda *_: None
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        servers.append(server)
+        return f"127.0.0.1:{server.server_address[1]}"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("handler", "error"), [(Banner, "printer_not_ready"), (QuietHTTP, "printer_unreachable")]
+)
+def test_another_service_on_the_port_prints_nothing(service, tmp_path, monkeypatch, handler, error):
+    """'Printed' for a receipt a web server swallowed is the worst answer."""
+    address = service(handler)
+    client = create_app(printer=address, state_dir=tmp_path).test_client()
+    body = client.post("/api/print", json={"text": "x", "key": "k"}).get_json()
+    assert body["ok"] is False
+    assert body["error"] == error
+    budget = client.get("/api/printer").get_json()["budget"]
+    assert budget["free"]["hour"]["used_cm"] == 0
+    assert client.get("/api/history").get_json()["entries"] == []
+
+    monkeypatch.setenv("RECEIPT_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["receipt.cli", "-", "--text", "x", "--host", address])
+    assert main() == 1
+
+
+def test_a_printer_with_another_dialect_still_prints(service, tmp_path):
+    """No status is no proof against the device; only plain text is."""
+    client = create_app(printer=service(Dialect), state_dir=tmp_path).test_client()
+    body = client.post("/api/print", json={"text": "x"}).get_json()
+    assert body["ok"] is True
+    assert body["printer"] is None
 
 
 def test_an_unreachable_printer_has_no_status():

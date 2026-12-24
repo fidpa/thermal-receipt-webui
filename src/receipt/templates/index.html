@@ -164,6 +164,7 @@ const printBtn = el("btn-print");
 let currentSize = document.querySelector(".size[aria-pressed=true]").dataset.size;
 let currentSha = null;
 let printerReady = false;
+let printing = false;
 let previewSeq = 0;
 let debounce = null;
 
@@ -173,7 +174,9 @@ function setStatus(message, kind) {
 }
 
 function updatePrintButton() {
-  printBtn.disabled = !printerReady || currentSha === null;
+  // The status query runs on a timer and ends here too: without the first
+  // condition it would free the button while a receipt is still going out.
+  printBtn.disabled = printing || !printerReady || currentSha === null;
 }
 
 async function refreshPreview() {
@@ -231,7 +234,12 @@ async function refreshPrinter() {
     const res = await fetch("/api/printer");
     const data = await res.json();
     printerReady = Boolean(data.configured);
-    if (!data.configured) {
+    if (!res.ok) {
+      // The service refuses, over a damaged ledger for instance. That says
+      // nothing about the printer, so its own sentence goes here.
+      lamp.dataset.state = "off";
+      lamp.textContent = data.message;
+    } else if (!data.configured) {
       lamp.dataset.state = "off";
       lamp.textContent = "No printer configured";
     } else if (data.printer && !data.printer.ready) {
@@ -302,20 +310,25 @@ async function refreshHistory() {
 
 async function doPrint() {
   if (printBtn.disabled) { return; }
-  printBtn.disabled = true;
+  printing = true;
+  updatePrintButton();
+  const sent = text.value;
   setStatus("Sending to the printer...");
   try {
     const res = await fetch("/api/print", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: text.value, sha: currentSha, size: currentSize }),
+      body: JSON.stringify({ text: sent, sha: currentSha, size: currentSize }),
     });
     const data = await res.json();
     if (data.ok) {
       setStatus(data.message, "ok");
-      text.value = "";
-      currentSha = null;
-      refreshPreview();
+      // Whoever typed on in the meantime keeps the new text.
+      if (text.value === sent) {
+        text.value = "";
+        currentSha = null;
+        refreshPreview();
+      }
       refreshHistory();
     } else {
       setStatus(data.message, "err");
@@ -323,6 +336,7 @@ async function doPrint() {
   } catch (err) {
     setStatus("Print failed: " + err.message, "err");
   }
+  printing = false;
   refreshPrinter();
 }
 

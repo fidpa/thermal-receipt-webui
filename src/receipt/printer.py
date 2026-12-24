@@ -39,6 +39,9 @@ PROBE_TIMEOUT_SECONDS = 0.8
 # The status query needs four rounds over the same connection; on a TM-T20IV
 # that costs about 100 ms in total (measured 19.09.2026).
 STATUS_TIMEOUT_SECONDS = 2.0
+# How long to listen for an answer to the receipt itself. A printer gives none;
+# a web server answers its first line at once.
+REPLY_TIMEOUT_SECONDS = 0.5
 
 # DLE EOT n - n picks the level: 1 printer status, 2 offline status, 3 error
 # status, 4 paper sensor.
@@ -67,6 +70,8 @@ class Status:
     paper_end: bool
     paper_low: bool
     error: bool
+    # Something answered, but in plain text: whatever it is, it does not print.
+    foreign: bool = False
 
     @property
     def ready(self) -> bool:
@@ -81,6 +86,8 @@ class Status:
         printer also sets the offline bit. "Printer is offline" would be
         formally right and useless to whoever has to reload the paper.
         """
+        if self.foreign:
+            return "Another service answers at this address, not an ESC/POS printer."
         if self.paper_end:
             return "Out of paper."
         if self.cover_open:
@@ -135,22 +142,51 @@ def parse_target(value: str | None) -> tuple[str | None, int]:
     return value, RAW_PORT
 
 
-def send_to_printer(host: str, data: bytes, port: int = RAW_PORT) -> bool:
+def _is_text(reply: bytes) -> bool:
+    """Whether an answer is plain text, as an HTTP, SSH or mail server gives it.
+
+    Only that is taken as proof of a foreign service. Binary answers that are no
+    status byte may come from a printer that speaks another dialect or reports
+    its state unasked, and refusing those would stop a device that prints.
+    """
+    return bool(reply) and all(0x20 <= byte <= 0x7E or byte in b"\r\n\t" for byte in reply)
+
+
+def _reply(sock: socket.socket) -> bytes:
+    """Read the beginning of an answer to the receipt, if one comes."""
+    sock.settimeout(REPLY_TIMEOUT_SECONDS)
+    try:
+        return sock.recv(16)
+    except OSError:
+        return b""
+
+
+def send_to_printer(
+    host: str, data: bytes, port: int = RAW_PORT, *, check_reply: bool = False
+) -> bool:
     """Send an ESC/POS byte stream to a network printer.
 
     Args:
         host: IP address or hostname of the printer.
         data: Raw ESC/POS byte stream.
         port: Raw port, 9100 by default on Epson and Star devices.
+        check_reply: Listen for a moment whether something answers in plain
+            text. For a device whose status could not be read: a web server on
+            the port stays silent until it has seen a whole line.
 
     Returns:
-        True on success, False when the printer could not be reached.
+        True on success, False when the printer could not be reached or
+        something else took the bytes.
     """
     try:
         with socket.create_connection((host, port), timeout=SEND_TIMEOUT_SECONDS) as sock:
             sock.sendall(data)
+            reply = _reply(sock) if check_reply else b""
     except OSError as exc:
         logger.error("printer %s:%d unreachable: %s", host, port, exc)
+        return False
+    if _is_text(reply):
+        logger.error("%s:%d answers the receipt with %r - that is no printer", host, port, reply)
         return False
     logger.info("sent %d bytes to %s:%d", len(data), host, port)
     return True
@@ -220,7 +256,8 @@ def read_status(host: str, port: int = RAW_PORT) -> Status | None:
 
     Returns:
         The status, or None when the printer was unreachable or sent something
-        that is not a valid status byte.
+        that is not a valid status byte. An answer in plain text is a status too:
+        not ready, because another service has the port.
     """
     answers: list[int] = []
     try:
@@ -245,6 +282,15 @@ def read_status(host: str, port: int = RAW_PORT) -> Status | None:
             port,
             " ".join(f"{byte:02x}" for byte in answers),
         )
+        if _is_text(bytes(answers)):
+            return Status(
+                online=False,
+                cover_open=False,
+                paper_end=False,
+                paper_low=False,
+                error=False,
+                foreign=True,
+            )
     return decoded
 
 
@@ -302,6 +348,7 @@ def send_receipt(
     *,
     owner: str = "",
     leaves_open: bool = False,
+    check_reply: bool = False,
     state_dir: Path | None = None,
 ) -> bool:
     """The shared route to paper - for the service and the command line alike.
@@ -314,19 +361,23 @@ def send_receipt(
         host: IP address or hostname of the printer.
         data: Raw ESC/POS byte stream.
         port: Raw port, 9100 by default on Epson and Star devices.
-        owner: Who this receipt belongs to - a job identifier, or empty.
+        owner: Who this receipt belongs to - a job identifier, or 'ip:' and the
+            source address for a sender without a job. Empty for the command
+            line, which always cuts.
         leaves_open: True when this receipt ends without a cut.
+        check_reply: See send_to_printer().
         state_dir: Directory holding the roll note; None takes the state directory.
 
     Returns:
-        True on success, False when the printer could not be reached.
+        True on success, False when the printer could not be reached or
+        something else took the bytes.
     """
     with _roll_lock:
         standing = open_roll(state_dir)
         if standing is not None and standing != owner:
             logger.info("severing the roll left open by %r", standing or "(no job)")
             data = cut_sequence() + data
-        if not send_to_printer(host, data, port):
+        if not send_to_printer(host, data, port, check_reply=check_reply):
             return False
         remember_roll(owner if leaves_open else None, state_dir)
     return True

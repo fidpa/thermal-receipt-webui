@@ -51,10 +51,18 @@ def test_preview_reports_the_column_count_per_size(client):
         assert body["cols"] == cols
 
 
-def test_unknown_size_falls_back_to_normal(client):
-    """A value from the network is validated, not trusted."""
-    body = client.post("/api/preview", json={"text": "x", "size": "gigantic"}).get_json()
+def test_a_missing_size_is_the_normal_one(client):
+    """A default stands for 'not given', never for 'not understood'."""
+    body = client.post("/api/preview", json={"text": "x"}).get_json()
     assert body["size"] == "normal"
+
+
+def test_a_heading_that_is_cut_off_is_flagged(client):
+    """At the large size 24 characters are enough to lose the end."""
+    text = "## Invoice 2026-000123, 1,234.56 EUR"
+    assert client.post("/api/preview", json={"text": text}).get_json()["warning"] is None
+    body = client.post("/api/preview", json={"text": text, "size": "large"}).get_json()
+    assert "cut off after 24" in body["warning"]
 
 
 def test_overlong_word_is_flagged(client):
@@ -208,10 +216,11 @@ def test_parse_target_reads_host_and_port():
 
 def test_size_key_rejects_anything_unknown():
     """Only the three documented keys pass."""
-    assert size_key("large") == "large"
-    assert size_key("nonsense") == "normal"
-    assert size_key(None) == "normal"
-    assert size_key(42) == "normal"
+    assert size_key({"size": "large"}) == "large"
+    assert size_key({}) == "normal"
+    assert size_key({"size": "nonsense"}) is None
+    assert size_key({"size": None}) is None
+    assert size_key({"size": 42}) is None
 
 
 def test_the_app_makes_its_own_info_messages_visible(tmp_path):

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from receipt.history import History, default_state_dir, label_for
 
 
@@ -97,6 +99,15 @@ def test_label_strips_paired_markup():
 def test_label_keeps_snake_case():
     """An underscore inside a word is not markup, here either."""
     assert label_for("the RECEIPT_PRINTER variable") == "the RECEIPT_PRINTER variable"
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_a_text_with_a_unicode_line_separator_stays(tmp_path, separator):
+    """Pasted from a web page or a PDF; the entry used to vanish."""
+    history = History(tmp_path / "history.jsonl")
+    history.add(f"one{separator}two", "normal")
+    history.add("after", "normal")
+    assert [entry["text"] for entry in history.entries()] == ["after", f"one{separator}two"]
 
 
 def test_label_skips_a_leading_rule():
